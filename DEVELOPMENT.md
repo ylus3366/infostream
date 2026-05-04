@@ -15,7 +15,7 @@ InfoStream 是一款自托管的个人信息流收集平台，基于 C++ 后端�
 | 层级 | 技术 | 用途 |
 |------|------|------|
 | 核心引擎 | C++17 | 抓取、解析、过滤、存储 |
-| 存储层 | SQLite3 | 结构化数据持久化 |
+| 存储层 | MySQL 8.0+ | 结构化数据持久化 |
 | HTTP 客户端 | libcurl | 远程信息源抓取 |
 | HTTP 服务端 | cpp-httplib | 提供前端 API 及静态文件 |
 | HTML 解析 | Gumbo-parser / 自实现 | 网页内容提取 |
@@ -53,8 +53,8 @@ InfoStream 是一款自托管的个人信息流收集平台，基于 C++ 后端�
                        │
 ┌──────────────────────▼──────────────────────────┐
 │                  存储层 (Storage)                 │
-│                   SQLite3                        │
-│      sources / items / tags / rules 表          │
+│                   MySQL                          │
+│      info_sources / info_items / info_tags / info_rules 表          │
 └─────────────────────────────────────────────────┘
 ```
 
@@ -67,7 +67,7 @@ InfoStream 是一款自托管的个人信息流收集平台，基于 C++ 后端�
 | `scheduler` | 定时任务调度、抓取队列管理 | `Scheduler`, `Task` |
 | `parser` | RSS/Atom/HTML 内容解析与正文提取 | `RssParser`, `HtmlParser` |
 | `filter` | 关键词匹配、规则过滤、去重 | `FilterEngine`, `Dedup` |
-| `storage` | SQLite 数据库操作封装 | `Database`, `Repository` |
+| `storage` | MySQL 数据库操作封装 | `Database`, `Repository` |
 | `server` | HTTP API 服务与静态资源托管 | `ApiServer` |
 | `frontend` | Web 静态页面 | `index.html`, `app.js`, `style.css` |
 
@@ -75,74 +75,83 @@ InfoStream 是一款自托管的个人信息流收集平台，基于 C++ 后端�
 
 ## 3. 数据库设计
 
-### 3.1 表结构
+建库建表脚本位于项目根目录 `schema.sql`，可直接在 MySQL 中执行。
 
-#### `sources` — 信息源配置
-
-```sql
-CREATE TABLE sources (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    name        TEXT    NOT NULL,
-    url         TEXT    NOT NULL,
-    type        TEXT    NOT NULL CHECK(type IN ('rss', 'atom', 'web', 'api')),
-    interval    INTEGER NOT NULL DEFAULT 3600,       -- 抓取间隔(秒)
-    enabled     INTEGER NOT NULL DEFAULT 1,
-    tags        TEXT    DEFAULT '',                    -- 逗号分隔标签
-    created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
-    updated_at  TEXT    NOT NULL DEFAULT (datetime('now'))
-);
+```bash
+mysql -u root -p < schema.sql
 ```
 
-#### `items` — 抓取条目
+### 3.1 完整建表脚本 (`schema.sql`)
 
 ```sql
-CREATE TABLE items (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_id   INTEGER NOT NULL REFERENCES sources(id),
-    title       TEXT    NOT NULL,
-    url         TEXT    NOT NULL UNIQUE,
-    summary     TEXT    DEFAULT '',
-    content     TEXT    DEFAULT '',                    -- 全文
-    author      TEXT    DEFAULT '',
-    published   TEXT,                                  -- 原文发布时间
-    fetched_at  TEXT    NOT NULL DEFAULT (datetime('now')),
-    is_read     INTEGER NOT NULL DEFAULT 0,
-    is_starred  INTEGER NOT NULL DEFAULT 0,
-    tags        TEXT    DEFAULT ''
-);
-```
+-- InfoStream Database Schema (MySQL)
+-- 使用方法: mysql -u root -p < schema.sql
 
-#### `tags` — 标签定义
+-- 建库
+CREATE DATABASE IF NOT EXISTS infostream
+    DEFAULT CHARSET utf8mb4
+    DEFAULT COLLATE utf8mb4_unicode_ci;
 
-```sql
-CREATE TABLE tags (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    name        TEXT    NOT NULL UNIQUE,
-    color       TEXT    DEFAULT '#4A90D9'
-);
-```
+USE infostream;
 
-#### `rules` — 过滤规则
+-- 信息源配置表
+CREATE TABLE IF NOT EXISTS info_sources (
+    id              INT             NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    name            VARCHAR(255)    NOT NULL,
+    url             VARCHAR(2048)   NOT NULL,
+    source_type     VARCHAR(10)     NOT NULL COMMENT 'rss | atom | web | api',
+    fetch_interval  INT             NOT NULL DEFAULT 3600,
+    enabled         TINYINT(1)      NOT NULL DEFAULT 1,
+    tags            VARCHAR(500)    NOT NULL DEFAULT '',
+    created_at      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    CHECK (source_type IN ('rss', 'atom', 'web', 'api'))
+) ENGINE=InnoDB;
 
-```sql
-CREATE TABLE rules (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    field       TEXT    NOT NULL CHECK(field IN ('title', 'content', 'author', 'tags')),
-    keyword     TEXT    NOT NULL,
-    action      TEXT    NOT NULL CHECK(action IN ('tag', 'skip', 'star')),
-    target      TEXT    DEFAULT '',                    -- action 参数(如标签名)
-    enabled     INTEGER NOT NULL DEFAULT 1
-);
-```
+-- 抓取条目表
+CREATE TABLE IF NOT EXISTS info_items (
+    id          INT             NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    source_id   INT             NOT NULL,
+    title       VARCHAR(500)    NOT NULL,
+    url         VARCHAR(2048)   NOT NULL,
+    summary     VARCHAR(1000)   NOT NULL DEFAULT '',
+    content     TEXT,
+    author      VARCHAR(200)    NOT NULL DEFAULT '',
+    published   DATETIME        NULL,
+    fetched_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    is_read     TINYINT(1)      NOT NULL DEFAULT 0,
+    is_starred  TINYINT(1)      NOT NULL DEFAULT 0,
+    tags        VARCHAR(500)    NOT NULL DEFAULT '',
+    UNIQUE KEY uk_url (url(191)),
+    CONSTRAINT fk_items_source FOREIGN KEY (source_id) REFERENCES info_sources(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 
-### 3.2 索引
+-- 标签定义表
+CREATE TABLE IF NOT EXISTS info_tags (
+    id      INT             NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    name    VARCHAR(100)    NOT NULL,
+    color   VARCHAR(7)      NOT NULL DEFAULT '#4A90D9',
+    UNIQUE KEY uk_tag_name (name)
+) ENGINE=InnoDB;
 
-```sql
-CREATE INDEX idx_items_source ON items(source_id);
-CREATE INDEX idx_items_published ON items(published);
-CREATE INDEX idx_items_is_read ON items(is_read);
-CREATE INDEX idx_items_url ON items(url);
-CREATE INDEX idx_rules_field ON rules(field);
+-- 过滤规则表
+CREATE TABLE IF NOT EXISTS info_rules (
+    id           INT            NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    match_field  VARCHAR(20)   NOT NULL COMMENT 'title | content | author | tags',
+    keyword      VARCHAR(255)  NOT NULL,
+    rule_action  VARCHAR(10)   NOT NULL COMMENT 'tag | skip | star',
+    target       VARCHAR(255)  NOT NULL DEFAULT '',
+    enabled      TINYINT(1)    NOT NULL DEFAULT 1,
+    CHECK (match_field IN ('title', 'content', 'author', 'tags')),
+    CHECK (rule_action IN ('tag', 'skip', 'star'))
+) ENGINE=InnoDB;
+
+-- 索引
+CREATE INDEX idx_info_items_source        ON info_items(source_id);
+CREATE INDEX idx_info_items_published     ON info_items(published);
+CREATE INDEX idx_info_items_is_read       ON info_items(is_read);
+CREATE INDEX idx_info_items_url           ON info_items(url(191));
+CREATE INDEX idx_info_rules_match_field   ON info_rules(match_field);
 ```
 
 ---
@@ -151,17 +160,23 @@ CREATE INDEX idx_rules_field ON rules(field);
 
 ### 4.1 配置模块 (`core/config.h`)
 
-以 JSON 文件作为配置入口，结构如下：
+系统配置分为两层：
+
+**① 应用配置 (`config.json`)** — 程序启动时读取的全局参数，不包含信息源定义。
 
 ```json
 {
     "server": {
         "host": "127.0.0.1",
         "port": 8080,
-        "web_root": "frontend"
+        "web_root": "../frontend"
     },
     "database": {
-        "path": "data/infostream.db"
+        "host": "${MYSQL_HOST}",
+        "port": "${MYSQL_PORT}",
+        "user": "${MYSQL_USER}",
+        "password": "${MYSQL_PASS}",
+        "dbname": "${MYSQL_DB}"
     },
     "fetcher": {
         "user_agent": "InfoStream/1.0",
@@ -173,6 +188,38 @@ CREATE INDEX idx_rules_field ON rules(field);
         "max_concurrent": 3
     }
 }
+```
+
+> 实际运行时，程序通过 `getenv("MYSQL_HOST")` 等调用从环境变量读取数据库连接信息，避免敏感信息硬编码。
+```
+
+**② 信息源配置 (`info_sources` 表)** — 通过 API 或直接 SQL 插入，不写在 `config.json` 中。程序启动后从数据库加载所有已启用的源，注册到调度器。
+
+信息源配置有两种途径：
+
+- **方式一（启动后通过 API 添加）：**
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/sources \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "36氪",
+    "url": "https://36kr.com/feed",
+    "source_type": "rss",
+    "fetch_interval": 1800,
+    "tags": "科技,创业"
+  }'
+```
+
+- **方式二（首次运行前直接 SQL 插入）：**
+
+```bash
+mysql -u root -p infostream -e "
+INSERT INTO info_sources (name, url, source_type, fetch_interval, tags)
+VALUES ('Hacker News', 'https://news.ycombinator.com/rss', 'rss', 3600, '技术,英文');
+INSERT INTO info_sources (name, url, source_type, fetch_interval, tags)
+VALUES ('知乎日报', 'https://daily.zhihu.com/story/rss', 'rss', 1800, '综合');
+"
 ```
 
 ### 4.2 抓取模块 (`fetcher/`)
@@ -235,12 +282,12 @@ struct FeedItem {
 **FilterEngine** 对解析后的条目执行链式规则：
 
 1. **去重** — 按 URL 或标题相似度（编辑距离）判断是否已存在
-2. **关键词匹配** — 遍历 `rules` 表，对 `field` 字段执行子串/正则匹配
+2. **关键词匹配** — 遍历 `info_rules` 表，对 `match_field` 字段执行子串/正则匹配
 3. **动作执行** — 匹配后执行打标签、跳过入库、标星等操作
 
 ### 4.6 存储模块 (`storage/`)
 
-**Database** 封装 SQLite3 操作：
+**Database** 封装 MySQL 操作：
 
 - 连接管理：单例模式，延迟初始化
 - Repository 模式：`SourceRepo`, `ItemRepo`, `TagRepo`, `RuleRepo`
@@ -361,7 +408,7 @@ infostream/
 
 | 依赖 | 版本 | 获取方式 |
 |------|------|----------|
-| SQLite3 | 系统包 / 源码 | `libsqlite3-dev` |
+| MySQL | ≥8.0 | `libmysqlclient-dev` / `mysql-connector-cpp` |
 | libcurl | ≥7.68 | `libcurl4-openssl-dev` |
 | cpp-httplib | ≥0.14 | FetchContent / 手动拷贝 |
 | Gumbo-parser | ≥0.12 | `libgumbo-dev` 或源码 |
@@ -376,9 +423,11 @@ project(InfoStream VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(SQLite3 REQUIRED)
 find_package(CURL REQUIRED)
 find_package(Gumbo REQUIRED)
+
+# MySQL Connector/C++
+find_package(MySQL REQUIRED)
 
 # cpp-httplib: header-only
 include(FetchContent)
@@ -396,7 +445,7 @@ FetchContent_MakeAvailable(json)
 add_executable(infostream src/main.cpp ...)
 target_link_libraries(infostream
     PRIVATE
-        SQLite::SQLite3
+        MySQL::client
         CURL::libcurl
         Gumbo::gumbo
         httplib::httplib
@@ -471,7 +520,7 @@ target_link_libraries(infostream
 - [x] 配置模块实现
 - [x] 日志模块实现
 - [x] 公共数据结构定义
-- [ ] 数据库模块：SQLite 初始化与建表
+- [ ] 数据库模块：MySQL 初始化与建表
 
 ### 阶段二：抓取与解析（第 3-4 周）
 
